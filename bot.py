@@ -1,10 +1,19 @@
+import os
+import json
+import asyncio
+from threading import Thread
+
 import firebase_admin
 from firebase_admin import credentials, db
+
+from flask import Flask
+
 from telegram import (
     Update,
     InlineKeyboardButton,
     InlineKeyboardMarkup
 )
+
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -14,51 +23,64 @@ from telegram.ext import (
     filters
 )
 
-# FLASK KEEP ALIVE
-from flask import Flask
-from threading import Thread
-import asyncio
-import os
+# =====================================================
+# FLASK KEEP ALIVE SERVER (for Render free plan)
+# =====================================================
 
-# ---------------- FLASK SERVER ----------------
+web_app = Flask(__name__)
 
-app_web = Flask(__name__)
-
-@app_web.route('/')
+@web_app.route("/")
 def home():
-    return "✅ Telegram Bot is running!"
+    return "✅ TeamStudyHUB Bot is running!"
 
 def run_web():
     port = int(os.environ.get("PORT", 10000))
-    app_web.run(host="0.0.0.0", port=port)
+    web_app.run(host="0.0.0.0", port=port)
 
 def keep_alive():
     t = Thread(target=run_web)
     t.start()
 
-# ---------------- CONFIG ----------------
+# =====================================================
+# LOAD ENV VARIABLES
+# =====================================================
 
-BOT_TOKEN = "YOUR_BOT_TOKEN"
-ADMIN_ID = 6651946441
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
+ADMIN_ID = int(os.environ.get("ADMIN_ID"))
 
-# ---------------- FIREBASE ----------------
+firebase_json = os.environ.get("FIREBASE_KEY")
 
-cred = credentials.Certificate("serviceAccountKey.json")
+if not firebase_json:
+    raise Exception("FIREBASE_KEY not set in environment")
+
+firebase_dict = json.loads(firebase_json)
+
+# =====================================================
+# FIREBASE INIT
+# =====================================================
+
+cred = credentials.Certificate(firebase_dict)
 
 firebase_admin.initialize_app(cred, {
-    "databaseURL": "https://YOUR_PROJECT_ID-default-rtdb.firebaseio.com/"
+    "databaseURL": f"https://{firebase_dict['project_id']}-default-rtdb.firebaseio.com/"
 })
 
 users_ref = db.reference("users")
 channels_ref = db.reference("force_channels")
 settings_ref = db.reference("settings")
 
+# =====================================================
+# ADMIN STATE TRACKING
+# =====================================================
+
 admin_state = {}
 
-# ---------------- DATABASE FUNCTIONS ----------------
+# =====================================================
+# DATABASE FUNCTIONS
+# =====================================================
 
-def add_user(uid):
-    users_ref.child(str(uid)).set(True)
+def add_user(user_id):
+    users_ref.child(str(user_id)).set(True)
 
 def get_users():
     data = users_ref.get()
@@ -68,10 +90,10 @@ def get_channels():
     data = channels_ref.get()
     return data if data else {}
 
-def add_channel(name):
-    channels_ref.push().set(name)
+def add_channel(channel):
+    channels_ref.push().set(channel)
 
-def delete_channel(key):
+def remove_channel(key):
     channels_ref.child(key).delete()
 
 def set_welcome(photo, caption):
@@ -84,9 +106,11 @@ def get_welcome():
         return data.get("photo"), data.get("caption")
     return None, None
 
-# ---------------- FORCE SUB CHECK ----------------
+# =====================================================
+# FORCE SUB CHECK
+# =====================================================
 
-async def check_force(uid, context):
+async def check_force(user_id, context):
 
     channels = get_channels()
 
@@ -95,16 +119,19 @@ async def check_force(uid, context):
         ch = channels[key]
 
         try:
-            member = await context.bot.get_chat_member(ch, uid)
+            member = await context.bot.get_chat_member(ch, user_id)
 
             if member.status in ["left", "kicked"]:
                 return False
+
         except:
             return False
 
     return True
 
-# ---------------- ADMIN PANEL BUTTONS ----------------
+# =====================================================
+# ADMIN PANEL BUTTONS
+# =====================================================
 
 def admin_panel():
 
@@ -116,22 +143,24 @@ def admin_panel():
 
         [InlineKeyboardButton("➖ Remove Channel", callback_data="remove_channel")],
 
-        [InlineKeyboardButton("🖼 Set Welcome", callback_data="set_welcome")],
+        [InlineKeyboardButton("🖼 Set Welcome Message", callback_data="set_welcome")],
 
-        [InlineKeyboardButton("👥 Users Count", callback_data="users")]
+        [InlineKeyboardButton("👥 Users Count", callback_data="users_count")]
 
     ])
 
-# ---------------- START ----------------
+# =====================================================
+# START COMMAND
+# =====================================================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
-    uid = update.effective_user.id
+    user_id = update.effective_user.id
 
-    add_user(uid)
+    add_user(user_id)
 
     # ADMIN VIEW
-    if uid == ADMIN_ID:
+    if user_id == ADMIN_ID:
 
         await update.message.reply_text(
             "👑 Admin Panel",
@@ -141,7 +170,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # NORMAL USER FORCE SUB
 
-    if not await check_force(uid, context):
+    if not await check_force(user_id, context):
 
         buttons = []
 
@@ -162,19 +191,21 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "🚨 Please join all channels to use this bot",
             reply_markup=InlineKeyboardMarkup(buttons)
         )
+
         return
 
-    # WELCOME MESSAGE
+    # SHOW WELCOME MESSAGE
 
     photo, caption = get_welcome()
 
     if photo:
+        await context.bot.send_photo(user_id, photo, caption)
 
-        await context.bot.send_photo(uid, photo, caption)
+# =====================================================
+# BUTTON HANDLER
+# =====================================================
 
-# ---------------- BUTTON HANDLER ----------------
-
-async def button_click(update: Update, context):
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     query = update.callback_query
     await query.answer()
@@ -213,7 +244,7 @@ async def button_click(update: Update, context):
             ])
 
         await query.message.reply_text(
-            "Select channel to remove",
+            "Select channel to remove:",
             reply_markup=InlineKeyboardMarkup(buttons)
         )
 
@@ -221,9 +252,9 @@ async def button_click(update: Update, context):
 
         key = data.replace("delete_", "")
 
-        delete_channel(key)
+        remove_channel(key)
 
-        await query.message.reply_text("Channel removed")
+        await query.message.reply_text("Channel removed successfully")
 
     elif data == "set_welcome":
 
@@ -233,7 +264,7 @@ async def button_click(update: Update, context):
             "Send welcome image with caption"
         )
 
-    elif data == "users":
+    elif data == "users_count":
 
         count = len(get_users())
 
@@ -241,25 +272,27 @@ async def button_click(update: Update, context):
             f"Total users: {count}"
         )
 
-# ---------------- ADMIN MESSAGE HANDLER ----------------
+# =====================================================
+# ADMIN MESSAGE HANDLER
+# =====================================================
 
-async def admin_handler(update: Update, context):
+async def admin_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
-    uid = update.effective_user.id
+    user_id = update.effective_user.id
 
-    if uid != ADMIN_ID:
+    if user_id != ADMIN_ID:
         return
 
-    state = admin_state.get(uid)
+    state = admin_state.get(user_id)
 
     # ADD CHANNEL
     if state == "add_channel":
 
         add_channel(update.message.text)
 
-        await update.message.reply_text("Channel added")
+        await update.message.reply_text("Channel added successfully")
 
-        admin_state[uid] = None
+        admin_state[user_id] = None
 
     # SET WELCOME
     elif state == "set_welcome":
@@ -271,11 +304,11 @@ async def admin_handler(update: Update, context):
 
             set_welcome(photo, caption)
 
-            await update.message.reply_text("Welcome updated")
+            await update.message.reply_text("Welcome message updated")
 
-            admin_state[uid] = None
+            admin_state[user_id] = None
 
-    # BROADCAST WITH PROGRESS
+    # BROADCAST
     elif state == "broadcast":
 
         users = get_users()
@@ -283,18 +316,18 @@ async def admin_handler(update: Update, context):
         total = len(users)
         sent = 0
 
-        msg = await update.message.reply_text(
+        progress_msg = await update.message.reply_text(
             "Broadcast started: 0%"
         )
 
-        for user in users:
+        for uid in users:
 
             try:
 
                 if update.message.photo:
 
                     await context.bot.send_photo(
-                        user,
+                        uid,
                         update.message.photo[-1].file_id,
                         update.message.caption
                     )
@@ -302,7 +335,7 @@ async def admin_handler(update: Update, context):
                 elif update.message.video:
 
                     await context.bot.send_video(
-                        user,
+                        uid,
                         update.message.video.file_id,
                         update.message.caption
                     )
@@ -310,7 +343,7 @@ async def admin_handler(update: Update, context):
                 else:
 
                     await context.bot.send_message(
-                        user,
+                        uid,
                         update.message.text
                     )
 
@@ -318,22 +351,24 @@ async def admin_handler(update: Update, context):
 
                 percent = int((sent / total) * 100)
 
-                await msg.edit_text(
+                await progress_msg.edit_text(
                     f"Broadcast progress: {percent}%"
                 )
 
             except:
                 pass
 
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.03)
 
-        await msg.edit_text(
+        await progress_msg.edit_text(
             "Broadcast completed 100%"
         )
 
-        admin_state[uid] = None
+        admin_state[user_id] = None
 
-# ---------------- MAIN ----------------
+# =====================================================
+# MAIN FUNCTION
+# =====================================================
 
 def main():
 
@@ -343,18 +378,18 @@ def main():
 
     app.add_handler(CommandHandler("start", start))
 
-    app.add_handler(CallbackQueryHandler(button_click))
+    app.add_handler(CallbackQueryHandler(button_handler))
 
     app.add_handler(MessageHandler(
         filters.ALL & filters.User(ADMIN_ID),
-        admin_handler
+        admin_message_handler
     ))
 
-    print("✅ Bot running with Flask & Firebase")
+    print("✅ Bot started successfully")
 
     app.run_polling()
 
-# ---------------- START BOT ----------------
+# =====================================================
 
 if __name__ == "__main__":
     main()
